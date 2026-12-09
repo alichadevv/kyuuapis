@@ -46,7 +46,7 @@ app.post('/api/v1/license', (req, res) => {
     action,       // "Activate" | "heartbeat"
     key,          // License Key dari user
     deviceId,     // Android ID / Hardware UUID
-    tokenId,      // Token sesi / Firebase / Auth token dari client
+    idToken,      // Token sesi / Firebase / Auth token dari client
     ver,          // Versi aplikasi
     binFp,        // Binary Fingerprint (hash file .so / native lib)
     model,        // Model HP
@@ -111,7 +111,7 @@ app.post('/api/v1/license', (req, res) => {
     action: action,
     key: license.key,
     deviceId: deviceId,
-    tokenId: tokenId || null,
+    idToken: idToken || null,
     ver: ver,
     binFp: binFp,
     Model: model,
@@ -152,6 +152,118 @@ app.post('/api/admin/generate', (req, res) => {
     createdAt: Date.now(),
     expiresAt: Date.now() + parseInt(days) * 24 * 60 * 60 * 1000,
     lastHeartbeat: null,
+app.post('/api/v1/license', (req, res) => {
+  const {
+    action,       // "Activate" | "heartbeat"
+    key,          // License Key dari user
+    deviceId,     // Android ID / Hardware UUID
+    idToken,      // Token sesi / Firebase / Auth token dari client
+    ver,          // Versi aplikasi
+    binFp,        // Binary Fingerprint (hash file .so / native lib)
+    model,        // Model HP
+    brand,        // Brand HP
+    androidVer,   // Versi OS
+    apkSig        // SHA-256 Signature Certificate APK
+  } = req.body || {};
+
+  if (!action || !key || !deviceId || !apkSig) {
+    return res.status(400).json({ status: 'error', message: 'Parameter tidak lengkap' });
+  }
+
+  const license = db.licenses.find(item => item.key === key);
+  if (!license) {
+    return res.status(404).json({ status: 'error', message: 'License Key tidak ditemukan' });
+  }
+
+  if (license.status !== 'ACTIVE') {
+    return res.status(403).json({ status: 'error', message: 'License diblokir atau kadaluarsa' });
+  }
+
+  const now = Date.now();
+  if (now > license.expiresAt) {
+    license.status = 'EXPIRED';
+    saveDB();
+    return res.status(403).json({ status: 'error', message: 'Masa aktif license telah habis' });
+  }
+
+  const EXPECTED_APK_SIG = process.env.EXPECTED_APK_SIG || apkSig;
+  if (apkSig !== EXPECTED_APK_SIG) {
+    return res.status(403).json({ status: 'error', message: 'Integritas APK tidak valid (Modded)' });
+  }
+
+  if (action === 'Activate') {
+    if (license.deviceId && license.deviceId !== deviceId) {
+      return res.status(403).json({ status: 'error', message: 'Key sudah terikat pada perangkat lain' });
+    }
+    license.deviceId = deviceId;
+    license.deviceInfo = { model, brand, androidVer, ver, binFp, apkSig };
+    license.activatedAt = now;
+  } else if (action === 'heartbeat') {
+    if (license.deviceId !== deviceId) {
+      return res.status(403).json({ status: 'error', message: 'DeviceId tidak cocok dengan aktivasi' });
+    }
+  } else {
+    return res.status(400).json({ status: 'error', message: 'Action tidak dikenali' });
+  }
+
+  license.lastHeartbeat = now;
+  saveDB();
+
+  const leaseDurationMs = 30 * 60 * 1000;
+  const leaseUntil = now + leaseDurationMs;
+  const sessionToken = crypto.randomBytes(24).toString('hex');
+
+  const securityHash = crypto
+    .createHash('sha256')
+    .update(`${key}:${deviceId}:${binFp || ''}:${apkSig}:${leaseUntil}`)
+    .digest('hex');
+
+  const responsePayload = {
+    action: action,
+    key: license.key,
+    deviceId: deviceId,
+    idToken: idToken || null,
+    ver: ver || null,
+    binFp: binFp || null,
+    model: model || null,
+    brand: brand || null,
+    androidVer: androidVer || null,
+    apkSig: apkSig,
+    license_server_token_v2: `v2.${Buffer.from(`${license.key}:${now}`).toString('base64')}`,
+    lease: leaseUntil,
+    token: sessionToken,
+    sh: securityHash,
+    have: true
+  };
+
+  const { signature } = signPayloadECDSA(responsePayload);
+
+  return res.json({
+    status: 'success',
+    data: responsePayload,
+    signature: signature
+  });
+});
+
+// ==========================================
+// 3. ENDPOINT ADMIN UNTUK NEXT.JS DASHBOARD
+// ==========================================
+app.get('/api/admin/licenses', (req, res) => {
+  res.json({ licenses: db.licenses, publicKey: PUBLIC_KEY });
+});
+
+app.post('/api/admin/generate', (req, res) => {
+  const { days = 30, note = 'Web Admin' } = req.body || {};
+  const parsedDays = Math.max(1, parseInt(days, 10) || 30);
+  const newKey = `PRO-${uuidv4().split('-')[0].toUpperCase()}-${uuidv4().split('-')[1].toUpperCase()}`;
+  const licenseObj = {
+    key: newKey,
+    status: 'ACTIVE',
+    deviceId: null,
+    deviceInfo: null,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + parsedDays * 24 * 60 * 60 * 1000,
+    lastHeartbeat: null,
     note
   };
   db.licenses.push(licenseObj);
@@ -160,18 +272,18 @@ app.post('/api/admin/generate', (req, res) => {
 });
 
 app.post('/api/admin/reset-device', (req, res) => {
-  const { key } = req.body;
+  const { key } = req.body || {};
   const license = db.licenses.find(l => l.key === key);
-  if (!license) return res.status(404).json({ error: 'Not found' });
+  if (!license) return res.status(404).json({ status: 'error', message: 'Not found' });
   license.deviceId = null;
   saveDB();
   res.json({ status: 'success' });
 });
 
 app.post('/api/admin/ban', (req, res) => {
-  const { key } = req.body;
+  const { key } = req.body || {};
   const license = db.licenses.find(l => l.key === key);
-  if (!license) return res.status(404).json({ error: 'Not found' });
+  if (!license) return res.status(404).json({ status: 'error', message: 'Not found' });
   license.status = license.status === 'BANNED' ? 'ACTIVE' : 'BANNED';
   saveDB();
   res.json({ status: 'success' });
