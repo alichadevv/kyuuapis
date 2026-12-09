@@ -258,6 +258,6 @@ if (process.env.TELEGRAM_BOT_TOKEN && !process.env.TELEGRAM_BOT_TOKEN.startsWith
   });
 }
 
-app.listen(process.env.PORT || 4000, () => {
+app.listen(process.env.PORT || 8080, () => {
   console.log(`License Server berjalan di https://8080-agrfwoqfojmwov2mry2wxn3ume.instabox.tech:${process.env.PORT || 8080}`);
 });
